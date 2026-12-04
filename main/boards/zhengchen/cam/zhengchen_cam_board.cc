@@ -15,6 +15,7 @@
 #include <driver/spi_common.h>
 #include <wifi_station.h>
 #include "power_manager.h"
+#include "power_save_timer.h"
 #include <esp_lvgl_port.h>
 #include <lvgl.h>
 #include "settings.h"
@@ -87,6 +88,29 @@ private:
     Pca9557* pca9557_;
     Esp32Camera* camera_;
     PowerManager* power_manager_ = new PowerManager(GPIO_NUM_47);
+    PowerSaveTimer* power_save_timer_ = nullptr;
+
+    void InitializePowerSaveTimer() {
+        power_save_timer_ = new PowerSaveTimer(-1, 30, -1);
+        power_save_timer_->OnEnterSleepMode([this]() {
+            GetDisplay()->SetPowerSaveMode(true);
+            GetBacklight()->SetBrightness(0);
+        });
+        power_save_timer_->OnExitSleepMode([this]() {
+            GetDisplay()->SetPowerSaveMode(false);
+            GetBacklight()->RestoreBrightness();
+        });
+        power_manager_->OnChargingStatusChanged([this](bool is_charging) {
+            if (is_charging) {
+                power_save_timer_->SetEnabled(false);
+                ESP_LOGI(TAG, "Charging started, auto screen-off disabled");
+            } else {
+                power_save_timer_->SetEnabled(true);
+                ESP_LOGI(TAG, "Charging stopped, auto screen-off enabled");
+            }
+        });
+        power_save_timer_->SetEnabled(power_manager_->IsDischarging());
+    }
 
     void InitializeI2c() {
         // Initialize I2C peripheral
@@ -121,6 +145,7 @@ private:
 
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
+            if (power_save_timer_) { power_save_timer_->WakeUp(); }
             auto& app = Application::GetInstance();
             // During startup (before connected), pressing BOOT button enters Wi-Fi config mode without reboot
             if (app.GetDeviceState() == kDeviceStateStarting) {
@@ -157,6 +182,7 @@ private:
         });
 
         volume_up_button_.OnClick([this]() {
+            if (power_save_timer_) { power_save_timer_->WakeUp(); }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
             if (volume > 100) {
@@ -173,6 +199,7 @@ private:
         });
 
         volume_down_button_.OnClick([this]() {
+            if (power_save_timer_) { power_save_timer_->WakeUp(); }
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
             if (volume < 0) {
@@ -285,6 +312,7 @@ public:
         InitializeButtons();
         InitializeCamera();
 		InitializeController();
+        InitializePowerSaveTimer();
         GetBacklight()->RestoreBrightness();
     }
 
@@ -309,6 +337,9 @@ public:
         charging = power_manager_->IsCharging();
         discharging = power_manager_->IsDischarging();
         if (discharging != last_discharging) {
+            if (power_save_timer_) {
+                power_save_timer_->SetEnabled(discharging);
+            }
             last_discharging = discharging;
         }
         level = std::max<uint32_t>(power_manager_->GetBatteryLevel(), 20);
@@ -327,6 +358,13 @@ public:
 
     virtual Camera* GetCamera() override {
         return camera_;
+    }
+
+    virtual void SetPowerSaveLevel(PowerSaveLevel level) override {
+        if (level != PowerSaveLevel::LOW_POWER && power_save_timer_) {
+            power_save_timer_->WakeUp();
+        }
+        WifiBoard::SetPowerSaveLevel(level);
     }
 };
 
